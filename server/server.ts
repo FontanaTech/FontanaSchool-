@@ -3,6 +3,7 @@ import { disconnect, keepConnectionsWarm } from './config/prisma.js';
 import { app } from './app.js';
 import { attachAdminLive } from './realtime/admin-live.js';
 import { existeAdministrador } from './services/bootstrap-admin.service.js';
+import { reportMissingDictationAudio } from './services/office-dictation.service.js';
 import { captureConsole } from './diagnostics/log-buffer.js';
 
 // Lo que el servidor escribe en la consola también queda en el panel de logs de la aplicación (Ctrl + Shift + L).
@@ -35,6 +36,10 @@ try {
 
 const server = app.listen(env.PORT, '0.0.0.0', () => {
   console.log(`Fontana School disponible en http://localhost:${env.PORT}`);
+  // Informa en el registro qué audio de dictado activo no trae este equipo (no bloquea el arranque).
+  void reportMissingDictationAudio()
+    .then((missing) => { if (missing.length) console.warn(`Audios de dictado ausentes en este equipo: ${missing.join(', ')}`); })
+    .catch((error) => console.error('No se pudieron revisar los audios del dictado:', error instanceof Error ? error.message : error));
 });
 
 attachAdminLive(server);

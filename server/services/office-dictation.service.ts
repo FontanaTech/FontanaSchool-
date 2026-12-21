@@ -53,6 +53,28 @@ export async function audioAvailableHere(exercise: { audioKey: string | null }):
   return Boolean(exercise.audioKey) && await getStorage().exists(exercise.audioKey!);
 }
 
+// Deja en el registro del servidor (Ctrl + Shift + L en escritorio) el archivo exacto que falta, para saber qué
+// audio no trae este equipo sin tener que adivinarlo.
+function logMissingAudio(exercise: { key: string; version: number; audioKey: string | null }, context: string): void {
+  console.error(JSON.stringify({
+    event: 'dictation_audio_missing', context, exercise: exercise.key, version: exercise.version, audioKey: exercise.audioKey,
+  }));
+}
+
+// Al arrancar: lista los dictados activos cuyo audio no está en este equipo. No cambia nada; solo informa.
+export async function reportMissingDictationAudio(db: Tx | typeof prisma = prisma): Promise<string[]> {
+  const rows = await db.dictationExercise.findMany({ where: { status: 'ACTIVE' }, orderBy: [{ key: 'asc' }, { version: 'desc' }] });
+  const latest = new Map<string, (typeof rows)[number]>();
+  for (const row of rows) if (!latest.has(row.key)) latest.set(row.key, row);
+  const missing: string[] = [];
+  for (const row of latest.values()) {
+    if (await audioAvailableHere(row)) continue;
+    missing.push(row.audioKey ?? `${row.key} (sin audio asociado)`);
+    logMissingAudio(row, 'startup');
+  }
+  return missing;
+}
+
 // Se puede presentar en este equipo: activo y con su audio aquí (o, solo en desarrollo, la voz de prueba).
 async function playableHere(exercise: { status: string; audioKey: string | null }): Promise<boolean> {
   return isPlayable(exercise) && (env.DICTATION_DEV_TTS || await audioAvailableHere(exercise));
@@ -114,7 +136,8 @@ export async function describeNext(userId: string, knownActivityId?: string) {
   const { exercise } = next;
   return {
     id: exercise.id, title: exercise.title, difficulty: exercise.difficulty, attemptId: next.attemptId,
-    hasAudio: Boolean(exercise.audioKey), devTts: !exercise.audioKey && env.DICTATION_DEV_TTS,
+    // Se muestra «Reproducir» solo si el archivo está en ESTE equipo, no basta con que la base tenga la clave.
+    hasAudio: await audioAvailableHere(exercise), devTts: !exercise.audioKey && env.DICTATION_DEV_TTS,
     audioDurationSeconds: exercise.audioDurationSeconds,
   };
 }
@@ -167,7 +190,7 @@ export async function getMetadata(userId: string, exerciseId: string, attemptId:
   const snapshot = result.configSnapshot as unknown as OfficeConfigSnapshot;
   return {
     exerciseId, attemptId, title: result.exercise.title, status: attempt.status,
-    hasAudio: Boolean(result.exercise.audioKey), devTts: !result.exercise.audioKey && env.DICTATION_DEV_TTS,
+    hasAudio: await audioAvailableHere(result.exercise), devTts: !result.exercise.audioKey && env.DICTATION_DEV_TTS,
     audioDurationSeconds: result.exercise.audioDurationSeconds,
     playsAllowed: snapshot.dictationMaxPlays, playsUsed: result.playsUsed, playsRemaining: Math.max(0, snapshot.dictationMaxPlays - result.playsUsed),
   };
@@ -182,20 +205,24 @@ export async function requestPlay(userId: string, exerciseId: string, attemptId:
     if (result.playsUsed >= snapshot.dictationMaxPlays) {
       throw new ConflictError('Ya usaste todas las reproducciones del dictado.', 'PLAYS_EXHAUSTED', { playsAllowed: snapshot.dictationMaxPlays });
     }
+    // Primero se comprueba el audio: una reproducción que no puede sonar nunca se descuenta.
+    // La base puede conservar la clave aunque el archivo local se haya perdido.
+    const audioKey = result.exercise.audioKey;
+    const audioAvailable = await audioAvailableHere(result.exercise);
+    if (!audioAvailable && !env.DICTATION_DEV_TTS) {
+      logMissingAudio(result.exercise, 'play');
+      throw new ConflictError(
+        'El audio de este dictado no está en este equipo. Actualiza la aplicación y vuelve a intentarlo; tu intento y tus reproducciones se conservan.',
+        'NO_AUDIO', { audioKey },
+      );
+    }
     const updated = await tx.dictationAttemptResult.update({ where: { attemptId }, data: { playsUsed: { increment: 1 } } });
     const remaining = Math.max(0, snapshot.dictationMaxPlays - updated.playsUsed);
-    // La base puede conservar la clave aunque el archivo local se haya perdido.
-    // En desarrollo, permite continuar con la voz del navegador en ese caso.
-    const audioKey = result.exercise.audioKey;
-    const audioAvailable = Boolean(audioKey && await getStorage().exists(audioKey));
     if (audioAvailable) {
       return { mode: 'audio' as const, playsRemaining: remaining, ...signedUrl(audioKey!, userId, now) };
     }
-    if (env.DICTATION_DEV_TTS) {
-      // Solo desarrollo y pruebas: la voz del navegador lee el texto. La interfaz lo marca como audio de prueba.
-      return { mode: 'tts' as const, playsRemaining: remaining, text: result.expectedText };
-    }
-    throw new ConflictError('Este ejercicio todavía no tiene audio autorizado.', 'NO_AUDIO');
+    // Solo desarrollo y pruebas: la voz del navegador lee el texto. La interfaz lo marca como audio de prueba.
+    return { mode: 'tts' as const, playsRemaining: remaining, text: result.expectedText };
   });
 }
 

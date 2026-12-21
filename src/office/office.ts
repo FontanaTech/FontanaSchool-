@@ -89,6 +89,8 @@ function bindImageZoom(container: HTMLElement): void {
 }
 
 export function showError(container: HTMLElement, error: unknown): void {
+  // Un error nunca convive con el indicador de carga: la tarjeta «Cargando…» se quita antes de mostrarlo.
+  container.querySelectorAll('.office-loading-card').forEach((card) => card.remove());
   let box = container.querySelector<HTMLElement>('.office-error');
   if (!box) {
     box = document.createElement('p');
@@ -146,18 +148,33 @@ export async function mountOffice(nombre: string, initial: SectionKey | null, ba
     reload: async () => { await ctx.refresh(); await render(); },
   };
 
+  // Cada carga lleva un número: si el asesor cambia de sección antes de que termine, la carga vieja se descarta y no
+  // pisa la pantalla nueva. Toda carga termina en la sección o en un error con «Reintentar», nunca en «Cargando…».
+  let renderToken = 0;
   async function render(): Promise<void> {
+    const token = ++renderToken;
+    const section = current;
+    // La sección dibuja sobre `view` solo mientras sea la vigente; una respuesta tardía de otra sección escribe en
+    // un contenedor suelto que nadie ve.
+    const detached = document.createElement('section');
+    const scoped: OfficeContext = {
+      get view() { return token === renderToken ? view : detached; },
+      get state() { return state; },
+      backHref, go: ctx.go, refresh: ctx.refresh, reload: ctx.reload,
+    };
     renderSteps();
-    view.innerHTML = loadingCard(`Cargando ${TITLES[current]}…`);
+    view.innerHTML = loadingCard(`Cargando ${TITLES[section]}…`);
     try {
-      if (current === 'bienvenida') await renderWelcome(ctx);
-      else if (current === 'mecanografia') (await import('./typing')).renderTyping(ctx);
-      else if (current === 'excel') await (await import('./excel')).renderExcel(ctx);
-      else if (current === 'ortografia') await (await import('./dictation')).renderDictation(ctx);
-      else await renderResult(ctx);
+      if (section === 'bienvenida') await renderWelcome(scoped);
+      else if (section === 'mecanografia') (await import('./typing')).renderTyping(scoped);
+      else if (section === 'excel') await (await import('./excel')).renderExcel(scoped);
+      else if (section === 'ortografia') await (await import('./dictation')).renderDictation(scoped);
+      else await renderResult(scoped);
+      if (token !== renderToken) return;
       await noticeIfExhausted();
     } catch (error) {
-      showError(view, error);
+      if (token !== renderToken) return;
+      renderLoadError(view, TITLES[section], error, () => { void render(); });
     }
   }
 
@@ -185,6 +202,20 @@ export async function mountOffice(nombre: string, initial: SectionKey | null, ba
   window.addEventListener('popstate', () => show(sectionFromPath(location.pathname) ?? state.currentSection, false));
   history.replaceState({ section: current }, '', `${BASE_PATH}/${current}`);
   await render();
+}
+
+// Error al cargar una sección: reemplaza la tarjeta de carga por el motivo y «Reintentar». Reintentar vuelve a pedir
+// la sección sin recargar la aplicación; el avance y los intentos están guardados en el servidor.
+export function renderLoadError(view: HTMLElement, title: string, error: unknown, retry: () => void): void {
+  view.innerHTML = `<section class="office-card" role="alert">
+      <p class="eyebrow">${escapar(title.toUpperCase())}</p>
+      <h1>No pudimos cargar esta sección</h1>
+      <p class="office-error">${escapar(errorMessage(error))}</p>
+      <p class="office-lead">Tu avance está guardado. Puedes reintentar sin cerrar la aplicación.</p>
+      <div class="office-actions"><button class="primary" type="button" data-office-retry>Reintentar</button></div>
+    </section>`;
+  const button = view.querySelector<HTMLButtonElement>('[data-office-retry]')!;
+  button.addEventListener('click', () => { button.disabled = true; retry(); }, { once: true });
 }
 
 // ---------------------------------------------------------------------------------------------

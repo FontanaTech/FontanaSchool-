@@ -1,7 +1,7 @@
 import { escapar } from '../http';
 import { isLowScore, lowScoreAlertHtml } from '../low-score';
 import { ApiError, officeApi, type DictationInfo, type DictationResult, type Lesson } from './api';
-import { errorMessage, lessonCard, loadingScreen, showError, type OfficeContext } from './office';
+import { errorMessage, lessonCard, loadingScreen, renderLoadError, showError, type OfficeContext } from './office';
 
 // Ortografía aplicada: lecciones cortas y un dictado. La nota la calcula el sistema experto del servidor;
 // las recomendaciones (con Ollama o por plantilla) llegan ya redactadas junto con el resultado.
@@ -15,7 +15,24 @@ function lockPasting(element: HTMLElement): void {
   });
 }
 
+// Borrador del dictado en este equipo: si la pantalla se recarga, falla la red o se cierra la aplicación, el asesor
+// recupera lo que llevaba escrito en el mismo intento. Se borra al enviar.
+const draftKey = (attemptId: string) => `fontana:dictado:borrador:${attemptId}`;
+function readDraft(attemptId: string): string {
+  try { return localStorage.getItem(draftKey(attemptId)) ?? ''; } catch { return ''; }
+}
+function saveDraft(attemptId: string, text: string): void {
+  try { if (text) localStorage.setItem(draftKey(attemptId), text); else localStorage.removeItem(draftKey(attemptId)); } catch { /* sin almacenamiento local */ }
+}
+
+// Un solo audio a la vez en toda la sección: al volver a dibujarla se detiene el anterior.
+let activeAudio: HTMLAudioElement | null = null;
+function stopActiveAudio(): void {
+  if (activeAudio) { activeAudio.pause(); activeAudio.removeAttribute('src'); activeAudio = null; }
+}
+
 export async function renderDictation(ctx: OfficeContext): Promise<void> {
+  stopActiveAudio();
   const section = ctx.state.sections.find((item) => item.key === 'ortografia')!;
   const cfg = ctx.state.config.dictation;
   if (section.status === 'COMPLETED') {
@@ -105,6 +122,24 @@ function renderExercise(ctx: OfficeContext): void {
     bindReview(ctx);
     return;
   }
+  // El servidor solo marca hasAudio si el archivo está en este equipo. Sin él no se ofrece «Reproducir»: se explica
+  // y se permite reintentar (por ejemplo, después de actualizar la aplicación) sin perder el avance.
+  if (!exercise.hasAudio && !exercise.devTts) {
+    ctx.view.innerHTML = `
+      <section class="office-card">
+        <p class="eyebrow">ORTOGRAFÍA APLICADA · DICTADO</p><h1>El audio del dictado no está disponible en este equipo</h1>
+        <p class="office-error" role="alert">Falta el audio autorizado de «${escapar(exercise.title)}». Actualiza la aplicación o avisa al administrador.</p>
+        <p class="office-lead">Tu intento, tus reproducciones y tu avance quedan guardados.</p>
+        <div class="office-actions"><button class="primary" id="dictation-recheck" type="button">Reintentar</button>${REVIEW_BUTTON}</div>
+      </section>`;
+    bindReview(ctx);
+    const recheck = ctx.view.querySelector<HTMLButtonElement>('#dictation-recheck')!;
+    recheck.addEventListener('click', () => {
+      recheck.disabled = true;
+      ctx.reload().catch((error) => renderLoadError(ctx.view, 'Ortografía aplicada', error, () => { void ctx.reload(); }));
+    });
+    return;
+  }
   ctx.view.innerHTML = `
     <section class="office-card" aria-labelledby="dictation-title">
       <p class="eyebrow">ORTOGRAFÍA APLICADA · DICTADO</p>
@@ -121,6 +156,7 @@ function renderExercise(ctx: OfficeContext): void {
   bindReview(ctx);
   const begin = ctx.view.querySelector<HTMLButtonElement>('#dictation-begin')!;
   begin.addEventListener('click', async () => {
+    if (begin.disabled) return;
     begin.disabled = true;
     begin.textContent = 'Preparando…';
     try {
@@ -143,6 +179,7 @@ function renderRunning(ctx: OfficeContext, exercise: DictationInfo, attemptId: s
       ${exercise.devTts ? '<p class="office-warning" role="note"><strong>Audio de prueba:</strong> se reproduce con la voz del navegador.</p>' : ''}
       <div class="office-dictation-player">
         <button class="primary" id="dictation-play" type="button">▶ Reproducir</button>
+        <button class="office-secondary" id="dictation-pause" type="button" hidden>❚❚ Pausar</button>
         <span id="dictation-plays" role="status">Reproducciones restantes: ${initialPlays} de ${cfg.maxPlays}</span>
       </div>
       <label class="office-label" for="dictation-input">Escribe lo que escuchas</label>
@@ -151,10 +188,13 @@ function renderRunning(ctx: OfficeContext, exercise: DictationInfo, attemptId: s
       <div class="office-actions"><button class="primary" id="dictation-submit" type="button">Enviar dictado</button></div>
     </section>`;
   const play = ctx.view.querySelector<HTMLButtonElement>('#dictation-play')!;
+  const pause = ctx.view.querySelector<HTMLButtonElement>('#dictation-pause')!;
   const plays = ctx.view.querySelector<HTMLElement>('#dictation-plays')!;
   const input = ctx.view.querySelector<HTMLTextAreaElement>('#dictation-input')!;
   const submit = ctx.view.querySelector<HTMLButtonElement>('#dictation-submit')!;
   lockPasting(input);
+  input.value = readDraft(attemptId);
+  input.addEventListener('input', () => saveDraft(attemptId, input.value));
   let remaining = initialPlays;
   let playing = false;
   if (remaining === 0) { play.disabled = true; }
@@ -171,12 +211,31 @@ function renderRunning(ctx: OfficeContext, exercise: DictationInfo, attemptId: s
     try {
       const response = await officeApi.dictationPlay(exercise.id, attemptId);
       setRemaining(response.playsRemaining);
-      const done = () => { playing = false; play.disabled = remaining <= 0; play.textContent = '▶ Reproducir'; };
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        playing = false; play.disabled = remaining <= 0; play.textContent = '▶ Reproducir';
+        pause.hidden = true; pause.textContent = '❚❚ Pausar';
+      };
       play.textContent = 'Reproduciendo…';
       if (response.mode === 'audio') {
+        stopActiveAudio();
         const audio = new Audio(response.url);
+        activeAudio = audio;
         audio.addEventListener('ended', done);
-        audio.addEventListener('error', () => { done(); showError(ctx.view, new Error('No se pudo reproducir el audio. Revisa tu conexión.')); });
+        audio.addEventListener('error', () => {
+          if (activeAudio !== audio) return;
+          done();
+          showError(ctx.view, new Error('No se pudo reproducir el audio. Pulsa «Reproducir» de nuevo; si persiste, actualiza la aplicación.'));
+        });
+        // Si el asesor sale de la sección, el audio se detiene (no sigue sonando en otra pantalla).
+        audio.addEventListener('timeupdate', () => { if (!play.isConnected) stopActiveAudio(); });
+        pause.hidden = false;
+        pause.onclick = () => {
+          if (audio.paused) { void audio.play(); pause.textContent = '❚❚ Pausar'; }
+          else { audio.pause(); pause.textContent = '▶ Continuar'; }
+        };
         await audio.play();
       } else {
         const utterance = new SpeechSynthesisUtterance(response.text);
@@ -187,9 +246,11 @@ function renderRunning(ctx: OfficeContext, exercise: DictationInfo, attemptId: s
         window.speechSynthesis.speak(utterance);
       }
     } catch (error) {
+      stopActiveAudio();
       playing = false;
       play.disabled = remaining <= 0;
       play.textContent = '▶ Reproducir';
+      pause.hidden = true;
       showError(ctx.view, error);
       if (error instanceof ApiError && error.code === 'PLAYS_EXHAUSTED') setRemaining(0);
     }
@@ -205,6 +266,8 @@ function renderRunning(ctx: OfficeContext, exercise: DictationInfo, attemptId: s
     const hide = loadingScreen('Revisando tu dictado…', 'Comparamos palabra por palabra y preparamos tus recomendaciones.');
     try {
       const result = await officeApi.dictationSubmit(exercise.id, { attemptId, typedText: input.value });
+      stopActiveAudio();
+      saveDraft(attemptId, '');
       await ctx.refresh().catch(() => undefined);
       hide();
       renderResult(ctx, result);
