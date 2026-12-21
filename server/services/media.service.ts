@@ -15,19 +15,21 @@ function secret(): string {
   return value;
 }
 
-function signature(key: string, expiresAt: number, userId: string): string {
-  return createHmac('sha256', secret()).update(`${key}.${expiresAt}.${userId}`).digest('base64url');
+// `play` (opcional): boleto de una reproducción del dictado. Va firmado para que no se pueda cambiar ni inventar.
+function signature(key: string, expiresAt: number, userId: string, play?: string): string {
+  return createHmac('sha256', secret()).update(`${key}.${expiresAt}.${userId}${play ? `.${play}` : ''}`).digest('base64url');
 }
 
-export function signedUrl(key: string, userId: string, now = new Date(), ttlSeconds = env.MEDIA_URL_TTL_SECONDS): { url: string; expiresAt: string } {
+export function signedUrl(key: string, userId: string, now = new Date(), ttlSeconds = env.MEDIA_URL_TTL_SECONDS, play?: string): { url: string; expiresAt: string } {
   const exp = Math.floor(now.getTime() / 1000) + ttlSeconds;
-  return { url: `/api/media/${key}?exp=${exp}&sig=${signature(key, exp, userId)}`, expiresAt: new Date(exp * 1000).toISOString() };
+  const playParam = play ? `&play=${encodeURIComponent(play)}` : '';
+  return { url: `/api/media/${key}?exp=${exp}${playParam}&sig=${signature(key, exp, userId, play)}`, expiresAt: new Date(exp * 1000).toISOString() };
 }
 
-export function verifySignedUrl(key: string, exp: number, sig: string, userId: string, now = new Date()): void {
+export function verifySignedUrl(key: string, exp: number, sig: string, userId: string, now = new Date(), play?: string): void {
   if (!MEDIA_KEY.test(key)) throw new NotFoundError('Archivo no encontrado.', 'MEDIA_NOT_FOUND');
   if (!Number.isFinite(exp) || exp * 1000 < now.getTime()) throw new ForbiddenError('El enlace del archivo venció. Vuelve a abrir la actividad.', 'MEDIA_URL_EXPIRED');
-  const expected = Buffer.from(signature(key, exp, userId));
+  const expected = Buffer.from(signature(key, exp, userId, play));
   const provided = Buffer.from(sig);
   if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) throw new ForbiddenError('El enlace del archivo no es válido.', 'MEDIA_URL_INVALID');
 }

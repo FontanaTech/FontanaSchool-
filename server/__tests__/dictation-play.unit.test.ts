@@ -18,7 +18,7 @@ const tx = {
 vi.mock('../config/prisma.js', () => ({ prisma: { $transaction: (fn: (db: typeof tx) => unknown) => fn(tx) } }));
 
 import { LocalDiskStorage, setStorageForTests } from '../integrations/storage.js';
-import { reportMissingDictationAudio, requestPlay } from '../services/office-dictation.service.js';
+import { consumePlay, reportMissingDictationAudio, requestPlay } from '../services/office-dictation.service.js';
 
 const folder = mkdtempSync(path.join(tmpdir(), 'fontana-reproduccion-'));
 setStorageForTests(new LocalDiskStorage(folder));
@@ -46,18 +46,51 @@ describe('reproducción del dictado', () => {
     log.mockRestore();
   });
 
-  it('con el archivo presente descuenta una reproducción y entrega la URL firmada', async () => {
+  it('con el archivo presente entrega la URL firmada con un boleto y todavía no descuenta', async () => {
     tx.attempt.findUnique.mockResolvedValue(attemptWith('dictado-presente-v1.mp3', 1));
-    tx.dictationAttemptResult.update.mockResolvedValue({ playsUsed: 2 });
     const response = await requestPlay('asesor', 'ejercicio-1', 'intento-1');
-    expect(response).toMatchObject({ mode: 'audio', playsRemaining: 1 });
-    expect((response as { url: string }).url).toMatch(/^\/api\/media\/dictado-presente-v1\.mp3\?exp=\d+&sig=/);
-    expect(tx.dictationAttemptResult.update).toHaveBeenCalledTimes(1);
+    expect(response).toMatchObject({ mode: 'audio', playsRemaining: 2, playsRemainingAfter: 1 });
+    expect((response as { url: string }).url).toMatch(/^\/api\/media\/dictado-presente-v1\.mp3\?exp=\d+&play=intento-1\.[A-Za-z0-9_-]+&sig=/);
+    expect(tx.dictationAttemptResult.update).not.toHaveBeenCalled();
   });
 
   it('con las reproducciones agotadas no consulta el audio ni descuenta', async () => {
     tx.attempt.findUnique.mockResolvedValue(attemptWith('dictado-presente-v1.mp3', 3));
     await expect(requestPlay('asesor', 'ejercicio-1', 'intento-1')).rejects.toMatchObject({ code: 'PLAYS_EXHAUSTED' });
+    expect(tx.dictationAttemptResult.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('la reproducción se descuenta cuando el audio llega al reproductor', () => {
+  beforeEach(() => vi.clearAllMocks());
+  const exp = Math.floor(Date.now() / 1000) + 300;
+  const id = '11111111-1111-4111-8111-111111111111';
+  const attempt = (playsUsed: number, status = 'IN_PROGRESS') => ({
+    id, userId: 'asesor', status, dictationResult: { attemptId: id, playsUsed, configSnapshot: { dictationMaxPlays: 2 } },
+  });
+
+  it('cuenta una sola vez por boleto aunque el reproductor pida el audio por partes', async () => {
+    tx.attempt.findUnique.mockResolvedValue(attempt(0));
+    await consumePlay('asesor', `${id}.boleto-uno-aaaa`, exp);
+    await consumePlay('asesor', `${id}.boleto-uno-aaaa`, exp);
+    await Promise.all([consumePlay('asesor', `${id}.boleto-dos-bbbb`, exp), consumePlay('asesor', `${id}.boleto-dos-bbbb`, exp)]);
+    expect(tx.dictationAttemptResult.update).toHaveBeenCalledTimes(2);
+  });
+
+  it('nunca pasa del máximo aunque se pidan boletos de sobra, y un boleto rechazado no queda marcado', async () => {
+    tx.attempt.findUnique.mockResolvedValue(attempt(2));
+    await expect(consumePlay('asesor', `${id}.boleto-tres-cccc`, exp)).rejects.toMatchObject({ code: 'PLAYS_EXHAUSTED' });
+    expect(tx.dictationAttemptResult.update).not.toHaveBeenCalled();
+    tx.attempt.findUnique.mockResolvedValue(attempt(1));
+    await consumePlay('asesor', `${id}.boleto-tres-cccc`, exp);
+    expect(tx.dictationAttemptResult.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechaza el boleto de otro asesor o de un dictado ya enviado', async () => {
+    tx.attempt.findUnique.mockResolvedValue(attempt(0));
+    await expect(consumePlay('otro', `${id}.boleto-cuatro-dd`, exp)).rejects.toMatchObject({ code: 'ATTEMPT_NOT_FOUND' });
+    tx.attempt.findUnique.mockResolvedValue(attempt(0, 'SUBMITTED'));
+    await expect(consumePlay('asesor', `${id}.boleto-cinco-ee`, exp)).rejects.toMatchObject({ code: 'ATTEMPT_CLOSED' });
     expect(tx.dictationAttemptResult.update).not.toHaveBeenCalled();
   });
 });

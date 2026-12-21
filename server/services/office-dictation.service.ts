@@ -1,4 +1,4 @@
-import { randomInt } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { env } from '../config/env.js';
 import { prisma } from '../config/prisma.js';
@@ -216,14 +216,51 @@ export async function requestPlay(userId: string, exerciseId: string, attemptId:
         'NO_AUDIO', { audioKey },
       );
     }
-    const updated = await tx.dictationAttemptResult.update({ where: { attemptId }, data: { playsUsed: { increment: 1 } } });
-    const remaining = Math.max(0, snapshot.dictationMaxPlays - updated.playsUsed);
     if (audioAvailable) {
-      return { mode: 'audio' as const, playsRemaining: remaining, ...signedUrl(audioKey!, userId, now) };
+      // No se descuenta todavía: se entrega un boleto firmado y la reproducción se cuenta cuando el reproductor
+      // del equipo descarga el audio (consumePlay). Si el audio no llega a sonar (error de red, del reproductor o
+      // del equipo), el asesor no pierde la reproducción.
+      const remaining = Math.max(0, snapshot.dictationMaxPlays - result.playsUsed);
+      const play = `${attemptId}.${randomBytes(12).toString('base64url')}`;
+      return { mode: 'audio' as const, playsRemaining: remaining, playsRemainingAfter: Math.max(0, remaining - 1), ...signedUrl(audioKey!, userId, now, undefined, play) };
     }
     // Solo desarrollo y pruebas: la voz del navegador lee el texto. La interfaz lo marca como audio de prueba.
+    const updated = await tx.dictationAttemptResult.update({ where: { attemptId }, data: { playsUsed: { increment: 1 } } });
+    const remaining = Math.max(0, snapshot.dictationMaxPlays - updated.playsUsed);
     return { mode: 'tts' as const, playsRemaining: remaining, text: result.expectedText };
   });
+}
+
+// Boletos de reproducción ya contados en este servidor (cada equipo tiene el suyo). Se guardan hasta que vence su URL.
+const countedPlays = new Map<string, number>();
+
+// Cuenta la reproducción del boleto la primera vez que el reproductor pide el audio. Las peticiones siguientes del
+// mismo boleto (el reproductor descarga por partes o al reanudar tras una pausa) no vuelven a contar. El tope se
+// revisa dentro de una transacción con el intento bloqueado: nunca se pasa del máximo aunque haya boletos de sobra.
+export async function consumePlay(userId: string, play: string, expiresAt: number, now = new Date()): Promise<void> {
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+  for (const [ticket, exp] of countedPlays) if (exp < nowSeconds) countedPlays.delete(ticket);
+  if (countedPlays.has(play)) return;
+  // Se marca antes de esperar a la base: dos peticiones simultáneas del mismo boleto no cuentan dos veces.
+  countedPlays.set(play, expiresAt);
+  const attemptId = play.split('.')[0]!;
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM induccion.intentos WHERE id = ${attemptId}::uuid FOR UPDATE`;
+      const attempt = await tx.attempt.findUnique({ where: { id: attemptId }, include: { dictationResult: true } });
+      const result = attempt?.dictationResult;
+      if (!attempt || attempt.userId !== userId || !result) throw new NotFoundError('Intento no encontrado.', 'ATTEMPT_NOT_FOUND');
+      if (attempt.status !== 'IN_PROGRESS') throw new ConflictError('El dictado ya terminó.', 'ATTEMPT_CLOSED');
+      const snapshot = result.configSnapshot as unknown as OfficeConfigSnapshot;
+      if (result.playsUsed >= snapshot.dictationMaxPlays) {
+        throw new ConflictError('Ya usaste todas las reproducciones del dictado.', 'PLAYS_EXHAUSTED', { playsAllowed: snapshot.dictationMaxPlays });
+      }
+      await tx.dictationAttemptResult.update({ where: { attemptId }, data: { playsUsed: { increment: 1 } } });
+    });
+  } catch (error) {
+    countedPlays.delete(play);
+    throw error;
+  }
 }
 
 export function toOllamaInput(evaluation: DictationEvaluation, minScore: number, rules: SpellingRuleInput[]) {

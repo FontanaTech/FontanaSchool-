@@ -25,6 +25,68 @@ function saveDraft(attemptId: string, text: string): void {
   try { if (text) localStorage.setItem(draftKey(attemptId), text); else localStorage.removeItem(draftKey(attemptId)); } catch { /* sin almacenamiento local */ }
 }
 
+// Prueba de sonido: un tono generado en el equipo (no es un audio del dictado ni gasta reproducciones). Confirma que
+// el asesor oye por sus audífonos o parlantes antes de empezar, para no gastar reproducciones sin escucharlas.
+const SOUND_OK_KEY = 'fontana:dictado:prueba-sonido';
+const soundChecked = (): boolean => { try { return sessionStorage.getItem(SOUND_OK_KEY) === '1'; } catch { return false; } };
+function markSoundChecked(): void { try { sessionStorage.setItem(SOUND_OK_KEY, '1'); } catch { /* sin almacenamiento */ } }
+
+async function playTestTone(): Promise<void> {
+  const AudioCtx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) throw new Error('Este equipo no permite reproducir sonido en la aplicación.');
+  const context = new AudioCtx();
+  await context.resume();
+  const gain = context.createGain();
+  gain.connect(context.destination);
+  const start = context.currentTime + 0.05;
+  for (const [offset, frequency] of [[0, 660], [0.45, 880]] as const) {
+    const tone = context.createOscillator();
+    tone.frequency.value = frequency;
+    tone.connect(gain);
+    gain.gain.setValueAtTime(0.25, start + offset);
+    tone.start(start + offset);
+    tone.stop(start + offset + 0.35);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  await context.close();
+}
+
+const SOUND_CHECK_HTML = `
+  <div class="office-sound-check" data-sound-check>
+    <p><strong>Prueba de sonido:</strong> ponte los audífonos y pulsa «Probar sonido». No gasta reproducciones del dictado.</p>
+    <div class="office-actions">
+      <button class="office-secondary" type="button" data-sound-play>🔊 Probar sonido</button>
+      <button class="office-secondary" type="button" data-sound-yes hidden>Sí, lo escuché</button>
+      <button class="office-secondary" type="button" data-sound-no hidden>No escuché nada</button>
+    </div>
+    <p class="office-note" data-sound-help hidden>Revisa que los audífonos estén conectados y seleccionados como salida de sonido de Windows (icono del parlante en la barra de tareas), que el volumen no esté en silencio y vuelve a probar.</p>
+  </div>`;
+
+function bindSoundCheck(root: HTMLElement, onOk: () => void): void {
+  const box = root.querySelector<HTMLElement>('[data-sound-check]');
+  if (!box) return;
+  const playButton = box.querySelector<HTMLButtonElement>('[data-sound-play]')!;
+  const yes = box.querySelector<HTMLButtonElement>('[data-sound-yes]')!;
+  const no = box.querySelector<HTMLButtonElement>('[data-sound-no]')!;
+  const help = box.querySelector<HTMLElement>('[data-sound-help]')!;
+  playButton.addEventListener('click', async () => {
+    if (playButton.disabled) return;
+    playButton.disabled = true;
+    try {
+      await playTestTone();
+      yes.hidden = false; no.hidden = false;
+    } catch (error) {
+      help.hidden = false;
+      help.textContent = errorMessage(error);
+    } finally {
+      playButton.disabled = false;
+      playButton.textContent = '🔊 Probar otra vez';
+    }
+  });
+  yes.addEventListener('click', () => { markSoundChecked(); box.remove(); onOk(); });
+  no.addEventListener('click', () => { help.hidden = false; });
+}
+
 // Un solo audio a la vez en toda la sección: al volver a dibujarla se detiene el anterior.
 let activeAudio: HTMLAudioElement | null = null;
 function stopActiveAudio(): void {
@@ -151,10 +213,12 @@ function renderExercise(ctx: OfficeContext): void {
         <li><strong>Meta de ortografía:</strong> ${cfg.minScore} puntos y ningún error crítico. Si no la alcanzas, verás tus correcciones y podrás seguir con el módulo.</li>
         ${exercise.devTts ? '<li><strong>Audio de prueba:</strong> este ejercicio se reproduce con la voz del navegador porque todavía no tiene audio autorizado.</li>' : ''}
       </ul>
-      <div class="office-actions"><button class="primary" id="dictation-begin" type="button">Iniciar dictado</button>${REVIEW_BUTTON}</div>
+      ${exercise.devTts || soundChecked() ? '' : SOUND_CHECK_HTML}
+      <div class="office-actions"><button class="primary" id="dictation-begin" type="button"${exercise.devTts || soundChecked() ? '' : ' disabled title="Primero haz la prueba de sonido"'}>Iniciar dictado</button>${REVIEW_BUTTON}</div>
     </section>`;
   bindReview(ctx);
   const begin = ctx.view.querySelector<HTMLButtonElement>('#dictation-begin')!;
+  bindSoundCheck(ctx.view, () => { begin.disabled = false; begin.removeAttribute('title'); });
   begin.addEventListener('click', async () => {
     if (begin.disabled) return;
     begin.disabled = true;
@@ -182,6 +246,7 @@ function renderRunning(ctx: OfficeContext, exercise: DictationInfo, attemptId: s
         <button class="office-secondary" id="dictation-pause" type="button" hidden>❚❚ Pausar</button>
         <span id="dictation-plays" role="status">Reproducciones restantes: ${initialPlays} de ${cfg.maxPlays}</span>
       </div>
+      ${exercise.devTts || soundChecked() ? '' : SOUND_CHECK_HTML}
       <label class="office-label" for="dictation-input">Escribe lo que escuchas</label>
       <textarea id="dictation-input" class="office-typing-input" rows="6" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
       <p class="office-note">Cuida las tildes, las mayúsculas y los signos. No se puede pegar texto.</p>
@@ -203,6 +268,9 @@ function renderRunning(ctx: OfficeContext, exercise: DictationInfo, attemptId: s
     plays.textContent = `Reproducciones restantes: ${value} de ${cfg.maxPlays}`;
     play.disabled = playing || value <= 0;
   };
+  // Tras un fallo, el contador sale del servidor (la reproducción solo se descontó si el audio llegó al equipo).
+  const syncRemaining = () => officeApi.dictationMeta(exercise.id, attemptId).then((meta) => setRemaining(meta.playsRemaining)).catch(() => undefined);
+  bindSoundCheck(ctx.view, () => undefined);
 
   play.addEventListener('click', async () => {
     if (playing || remaining <= 0) return;
@@ -224,10 +292,16 @@ function renderRunning(ctx: OfficeContext, exercise: DictationInfo, attemptId: s
         const audio = new Audio(response.url);
         activeAudio = audio;
         audio.addEventListener('ended', done);
+        // La reproducción se descuenta en el servidor cuando el audio llega; aquí se refleja al empezar a sonar.
+        audio.addEventListener('playing', () => {
+          ctx.view.querySelector('.office-error')?.remove();
+          if (!finished && remaining > response.playsRemainingAfter) setRemaining(response.playsRemainingAfter);
+        });
         audio.addEventListener('error', () => {
           if (activeAudio !== audio) return;
           done();
-          showError(ctx.view, new Error('No se pudo reproducir el audio. Pulsa «Reproducir» de nuevo; si persiste, actualiza la aplicación.'));
+          void syncRemaining();
+          showError(ctx.view, new Error('No se pudo reproducir el audio. Pulsa «Reproducir» de nuevo; si el audio no llegó a sonar, no se descontó la reproducción.'));
         });
         // Si el asesor sale de la sección, el audio se detiene (no sigue sonando en otra pantalla).
         audio.addEventListener('timeupdate', () => { if (!play.isConnected) stopActiveAudio(); });
@@ -251,8 +325,10 @@ function renderRunning(ctx: OfficeContext, exercise: DictationInfo, attemptId: s
       play.disabled = remaining <= 0;
       play.textContent = '▶ Reproducir';
       pause.hidden = true;
-      showError(ctx.view, error);
+      // Un fallo del reproductor del equipo llega en inglés y sin contexto: se explica en el idioma del aula.
+      showError(ctx.view, error instanceof ApiError ? error : new Error('El audio no pudo sonar en este equipo. Pulsa «Reproducir» de nuevo; si el audio no llegó a sonar, no se descontó la reproducción.'));
       if (error instanceof ApiError && error.code === 'PLAYS_EXHAUSTED') setRemaining(0);
+      else void syncRemaining();
     }
   });
 

@@ -78,6 +78,7 @@ export const officeApi = {
 
   dictationNext: () => get<{ exercise: DictationInfo | null }>('/dictation/next'),
   dictationStart: (id: string) => post<DictationStarted>(`/dictation/${id}/attempts`),
+  dictationMeta: (id: string, attemptId: string) => get<{ playsAllowed: number; playsUsed: number; playsRemaining: number }>(`/dictation/${id}?attemptId=${encodeURIComponent(attemptId)}`),
   dictationPlay: (id: string, attemptId: string) => post<DictationPlay>(`/dictation/${id}/play`, { attemptId }),
   dictationSubmit: (id: string, body: { attemptId: string; typedText: string }) => post<DictationResult>(`/dictation/${id}/submit`, body),
 };
@@ -96,7 +97,9 @@ export type ExcelResult = { attemptId: string; number: number; title: string; st
 
 export type DictationStarted = { attemptId: string; number: number; resumed: boolean; exerciseId: string; playsAllowed: number; playsUsed: number; playsRemaining: number };
 export type DictationPlay =
-  | { mode: 'audio'; url: string; expiresAt: string; playsRemaining: number }
+  // playsRemaining: antes de esta reproducción; playsRemainingAfter: cuando el audio empieza a sonar (se descuenta
+  // al llegar al reproductor).
+  | { mode: 'audio'; url: string; expiresAt: string; playsRemaining: number; playsRemainingAfter: number }
   | { mode: 'tts'; text: string; playsRemaining: number };
 export type Correction = { position: number; type: string; expected: string; written: string; ruleKey: string | null; severity: 'CRITICAL' | 'MINOR'; weight: number; explanation: string };
 export type Recommendation = { resumen: string; fortalezas: string[]; recomendaciones: string[]; proximoPaso: string };
